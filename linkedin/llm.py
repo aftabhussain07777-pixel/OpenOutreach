@@ -90,7 +90,10 @@ def run_agent_sync(coro: Awaitable[_T]) -> _T:
 
 def _build_openai(cfg, *, model_field: str = "ai_model"):
     from openai import AsyncOpenAI
-    from pydantic_ai.models.openai import OpenAIModel
+    try:
+        from pydantic_ai.models.openai import OpenAIModel
+    except ImportError:  # pydantic_ai 2.x renamed the class
+        from pydantic_ai.models.openai import OpenAIChatModel as OpenAIModel
     from pydantic_ai.providers.openai import OpenAIProvider
     model_name = getattr(cfg, model_field)
     client = AsyncOpenAI(api_key=cfg.llm_api_key, max_retries=_MAX_RETRIES)
@@ -139,7 +142,10 @@ def _build_cohere(cfg, *, model_field: str = "ai_model"):
 def _build_openai_compatible(cfg, *, model_field: str = "ai_model"):
     if not cfg.llm_api_base:
         raise ValueError("LLM_API_BASE is required for the openai_compatible provider.")
-    from pydantic_ai.models.openai import OpenAIModel
+    try:
+        from pydantic_ai.models.openai import OpenAIModel
+    except ImportError:  # pydantic_ai 2.x renamed the class
+        from pydantic_ai.models.openai import OpenAIChatModel as OpenAIModel
     from pydantic_ai.providers.openai import OpenAIProvider
     model_name = getattr(cfg, model_field)
     return OpenAIModel(model_name, provider=OpenAIProvider(
