@@ -137,18 +137,20 @@ sqlite3 -header -column data/db.sqlite3 \
 
 ### Post-adjustment batch — 2026-12-07
 
-- **51 decisions:** 40 failed, 11 qualified (~22%).
+- **54 decisions:** 40 failed, 13 qualified, 1 pending (~26% accepted).
 - First acceptance under the loosened rule: `galitbrodie`, Head of Delivery at a mid-size US digital
   agency with a client roster and multiple services (creative, media, strategy).
 - Out-of-geo leads (Croatia, India) and non-agency profiles (BPO/insurance) are still rejected.
-- **7 of 26** keywords consumed; 11 qualified deals waiting for the next connect slot.
+- **7 of 26** keywords consumed.
+- First connection sent: `mark-siracusa` (Agency Operations Director, US) moved to `PENDING` at
+  2026-12-07 18:37 UTC. No message is sent until the connection is accepted.
 - No new geo, AI/automation, solo/micro, or enterprise leaks observed.
 
 ### Metrics to record
 
 | Metric | Definition | Target | Observed (latest checkpoint) |
 |:--|:--|:--|:--|
-| Acceptance rate | accepted / total decisions | inform, not optimize | 11/51 (~22%) |
+| Acceptance rate | accepted / total decisions | inform, not optimize | 14/54 (~26%) |
 | Geo leaks | accepted deals outside target regions | 0 | 0 |
 | AI/automation leaks | accepted deals whose main service is AI/automation | 0 | 0 |
 | Solo/micro leaks | accepted deals under ~20 staff | 0 | 0 |
