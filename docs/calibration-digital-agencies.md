@@ -122,16 +122,29 @@ sqlite3 -header -column data/db.sqlite3 \
 > The `reason` text often restates the target rules, so keyword matching on it is **directional
 > only**. Judge geography / company-type leaks by reading the accepted deals manually.
 
+### First live results — 2026-12-07 (at adjustment time)
+
+- **41 decisions:** 34 failed, 7 qualified (~17%).
+- **6 of 26** keyword seeds consumed.
+- Accepted profiles were agency operations leaders: 5 `Marketing & Advertising`, 1
+  `Computer Software` (digital agency group), 1 `Management Consulting` (fractional COO).
+- **No observed** out-of-geo, AI/automation, solo/micro, or enterprise leaks.
+- The initial strict size rule produced **11 consecutive size-based rejections**; that triggered the
+  adjustment below.
+- Borderline: the fractional COO serves agency owners rather than owning one agency's budget. Recheck
+  against the buyer rule in the next batch.
+- The 7 accepts landed **before** the adjustment; the next batch is the real test of the loosened rule.
+
 ### Metrics to record
 
-| Metric | Definition | Target | Observed |
+| Metric | Definition | Target | Observed (first checkpoint) |
 |:--|:--|:--|:--|
-| Acceptance rate | accepted / total decisions | inform, not optimize | |
-| Geo leaks | accepted deals outside target regions | 0 | |
-| AI/automation leaks | accepted deals whose main service is AI/automation | 0 | |
-| Solo/micro leaks | accepted deals under ~20 staff | 0 | |
-| Enterprise leaks | accepted deals at 500+ orgs | 0 | |
-| False negatives | genuine agencies rejected | spot-check only | |
+| Acceptance rate | accepted / total decisions | inform, not optimize | 7/41 (~17%) |
+| Geo leaks | accepted deals outside target regions | 0 | 0 |
+| AI/automation leaks | accepted deals whose main service is AI/automation | 0 | 0 |
+| Solo/micro leaks | accepted deals under ~20 staff | 0 | 0 |
+| Enterprise leaks | accepted deals at 500+ orgs | 0 | 0 |
+| False negatives | genuine agencies rejected | spot-check only | 11 consecutive size-rule rejects before adjustment |
 
 ### Review gates and rule changes
 
@@ -146,7 +159,7 @@ sqlite3 -header -column data/db.sqlite3 \
 | Date | Decision count | Change made | Reason | Re-validated? |
 |:--|:--|:--|:--|:--|
 | 2026-12-07 | 0 (pre-launch) | none | baseline calibration clean | n/a |
-| | | | | |
+| 2026-12-07 | 11 | Loosened `SIZE RULE`: one fit signal instead of two; headcount is a proxy, not a gate; tenure / multiple services / client roster / senior ops title count | 0/11 qualified, all size-rule false negatives | 4/4 positive controls pass, 8/8 negative controls reject |
 | | | | | |
 
 ---
