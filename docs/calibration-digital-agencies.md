@@ -135,16 +135,25 @@ sqlite3 -header -column data/db.sqlite3 \
   against the buyer rule in the next batch.
 - The 7 accepts landed **before** the adjustment; the next batch is the real test of the loosened rule.
 
+### Post-adjustment batch — 2026-12-07
+
+- **51 decisions:** 40 failed, 11 qualified (~22%).
+- First acceptance under the loosened rule: `galitbrodie`, Head of Delivery at a mid-size US digital
+  agency with a client roster and multiple services (creative, media, strategy).
+- Out-of-geo leads (Croatia, India) and non-agency profiles (BPO/insurance) are still rejected.
+- **7 of 26** keywords consumed; 11 qualified deals waiting for the next connect slot.
+- No new geo, AI/automation, solo/micro, or enterprise leaks observed.
+
 ### Metrics to record
 
-| Metric | Definition | Target | Observed (first checkpoint) |
+| Metric | Definition | Target | Observed (latest checkpoint) |
 |:--|:--|:--|:--|
-| Acceptance rate | accepted / total decisions | inform, not optimize | 7/41 (~17%) |
+| Acceptance rate | accepted / total decisions | inform, not optimize | 11/51 (~22%) |
 | Geo leaks | accepted deals outside target regions | 0 | 0 |
 | AI/automation leaks | accepted deals whose main service is AI/automation | 0 | 0 |
 | Solo/micro leaks | accepted deals under ~20 staff | 0 | 0 |
 | Enterprise leaks | accepted deals at 500+ orgs | 0 | 0 |
-| False negatives | genuine agencies rejected | spot-check only | 11 consecutive size-rule rejects before adjustment |
+| False negatives | genuine agencies rejected | spot-check only | 11 consecutive size-rule rejects before adjustment; post-adjustment batch accepted established agencies without headcount |
 
 ### Review gates and rule changes
 
