@@ -406,3 +406,171 @@ class TestHandleFollowUp:
         assert deal_after.agent_action_reason == "Lead needs more time"
         assert deal_after.agent_conversation_summary == "Lead is evaluating"
         assert deal_after.agent_user_states["recipient"]["recognition"] == 3
+
+
+def _configure_templates(fake_session):
+    fake_session.campaign.booking_link = "https://cal.com/test"
+    fake_session.campaign.first_message_template = (
+        "Hi {first_name}, first touch. Book: {booking_link}"
+    )
+    fake_session.campaign.follow_up_template = (
+        "Hi {first_name}, quick follow-up. Book: {booking_link}"
+    )
+    fake_session.campaign.save(update_fields=[
+        "booking_link", "first_message_template", "follow_up_template",
+    ])
+
+
+class TestTemplateSequence:
+    """The deterministic 2-touch sequence for campaigns with templates."""
+
+    @patch("linkedin.db.chat.sync_conversation")
+    @patch("linkedin.actions.message.send_raw_message", return_value=True)
+    @patch("linkedin.agents.follow_up.run_follow_up_agent")
+    def test_first_message_uses_template(
+        self, mock_agent, mock_send, mock_sync, fake_session
+    ):
+        _configure_templates(fake_session)
+        _make_connected(fake_session)
+
+        deal = Deal.objects.get(lead__public_identifier="alice", campaign=fake_session.campaign)
+        _handle_follow_up_nudge(fake_session, deal)
+
+        mock_agent.assert_not_called()
+        mock_send.assert_called_once()
+        assert mock_send.call_args[0][2] == (
+            "Hi Alice, first touch. Book: https://cal.com/test"
+        )
+        assert ActionLog.objects.filter(action_type=ActionLog.ActionType.FOLLOW_UP).count() == 1
+
+        deal.refresh_from_db()
+        assert deal.state == ProfileState.CONNECTED
+        assert deal.unanswered_follow_up_count == 1
+        assert timedelta(hours=71) < (deal.next_follow_up_at - timezone.now()) <= timedelta(hours=73)
+
+    @patch("linkedin.db.chat.sync_conversation")
+    @patch("linkedin.actions.message.send_raw_message", return_value=True)
+    @patch("linkedin.agents.follow_up.run_follow_up_agent")
+    def test_follow_up_closes_immediately(
+        self, mock_agent, mock_send, mock_sync, fake_session
+    ):
+        _configure_templates(fake_session)
+        _make_connected(fake_session)
+
+        deal = Deal.objects.get(lead__public_identifier="alice", campaign=fake_session.campaign)
+        deal.unanswered_follow_up_count = 1
+        deal.save(update_fields=["unanswered_follow_up_count"])
+
+        _handle_follow_up_nudge(fake_session, deal)
+
+        mock_agent.assert_not_called()
+        assert mock_send.call_args[0][2] == (
+            "Hi Alice, quick follow-up. Book: https://cal.com/test"
+        )
+
+        deal.refresh_from_db()
+        assert deal.state == ProfileState.COMPLETED
+        assert deal.outcome == "unresponsive"
+        assert deal.unanswered_follow_up_count == 2
+
+    @patch("linkedin.db.chat.sync_conversation")
+    @patch("linkedin.actions.message.send_raw_message", return_value=True)
+    @patch("linkedin.agents.follow_up.run_follow_up_agent")
+    def test_no_third_message(
+        self, mock_agent, mock_send, mock_sync, fake_session
+    ):
+        _configure_templates(fake_session)
+        _make_connected(fake_session)
+
+        deal = Deal.objects.get(lead__public_identifier="alice", campaign=fake_session.campaign)
+        deal.unanswered_follow_up_count = 2
+        deal.save(update_fields=["unanswered_follow_up_count"])
+
+        _handle_follow_up_nudge(fake_session, deal)
+
+        mock_send.assert_not_called()
+        mock_agent.assert_not_called()
+        deal.refresh_from_db()
+        assert deal.state == ProfileState.COMPLETED
+        assert deal.outcome == "unresponsive"
+
+    @patch("linkedin.tasks.check_messages._has_manual_messages_recently", return_value=True)
+    @patch("linkedin.db.chat.sync_conversation")
+    @patch("linkedin.actions.message.send_raw_message", return_value=True)
+    @patch("linkedin.agents.follow_up.run_follow_up_agent")
+    def test_manual_message_pauses_sequence(
+        self, mock_agent, mock_send, mock_sync, mock_manual, fake_session
+    ):
+        _configure_templates(fake_session)
+        _make_connected(fake_session)
+
+        deal = Deal.objects.get(lead__public_identifier="alice", campaign=fake_session.campaign)
+        _handle_follow_up_nudge(fake_session, deal)
+
+        mock_send.assert_not_called()
+        mock_agent.assert_not_called()
+        deal.refresh_from_db()
+        assert deal.state == ProfileState.CONNECTED
+        assert deal.unanswered_follow_up_count == 0
+        assert timedelta(days=6) < (deal.next_follow_up_at - timezone.now()) <= timedelta(days=8)
+
+    @patch("linkedin.db.chat.sync_conversation")
+    @patch("linkedin.actions.message.send_raw_message", return_value=True)
+    @patch("linkedin.agents.follow_up.run_follow_up_agent")
+    def test_blank_templates_fall_back_to_agent(
+        self, mock_agent, mock_send, mock_sync, fake_session
+    ):
+        mock_agent.return_value = FollowUpDecision(
+            action="send_message",
+            message="Agent wrote this.",
+            follow_up_hours=72,
+            user_states=_SAMPLE_USER_STATES,
+            objective=Objective(category="acknowledge", description="Rapport"),
+            conversation_summary="First touch",
+            action_reason="Open to chat",
+        )
+        with patch("linkedin.db.summaries.materialize_profile_summary_if_missing"):
+            _make_connected(fake_session)
+            deal = Deal.objects.get(lead__public_identifier="alice", campaign=fake_session.campaign)
+            _handle_follow_up_nudge(fake_session, deal)
+
+        mock_agent.assert_called_once()
+        assert mock_send.call_args[0][2] == "Agent wrote this."
+
+
+@pytest.mark.django_db
+class TestTrackedDeals:
+    def test_includes_recently_closed_unresponsive(self, fake_session):
+        from crm.models import Lead
+        from linkedin.tasks.check_messages import _tracked_deals
+
+        _make_connected(fake_session)
+        Lead.objects.filter(public_identifier="alice").update(
+            urn="urn:li:fsd_profile:ALICE",
+        )
+        set_profile_state(
+            fake_session, "alice",
+            ProfileState.COMPLETED.value, outcome="unresponsive",
+        )
+
+        tracked = _tracked_deals(fake_session.campaign)
+        assert any(d.lead.public_identifier == "alice" for d in tracked)
+
+    def test_excludes_expired_closed_deals(self, fake_session):
+        from crm.models import Lead
+        from linkedin.tasks.check_messages import REPLY_AFTER_CLOSE_DAYS, _tracked_deals
+
+        _make_connected(fake_session)
+        Lead.objects.filter(public_identifier="alice").update(
+            urn="urn:li:fsd_profile:ALICE",
+        )
+        set_profile_state(
+            fake_session, "alice",
+            ProfileState.COMPLETED.value, outcome="unresponsive",
+        )
+        Deal.objects.filter(lead__public_identifier="alice").update(
+            update_date=timezone.now() - timedelta(days=REPLY_AFTER_CLOSE_DAYS + 1),
+        )
+
+        tracked = _tracked_deals(fake_session.campaign)
+        assert not any(d.lead.public_identifier == "alice" for d in tracked)

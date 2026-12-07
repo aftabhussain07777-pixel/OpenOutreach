@@ -21,6 +21,7 @@ import logging
 from datetime import timedelta
 
 from django.contrib.contenttypes.models import ContentType
+from django.db.models import Q
 from django.utils import timezone
 from termcolor import colored
 
@@ -37,6 +38,10 @@ from linkedin.tasks.follow_up import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Deals closed as unresponsive stay inbox-tracked for this many days so a
+# late reply still reaches the AI conversation agent (reply-only, no nudges).
+REPLY_AFTER_CLOSE_DAYS = 30
 
 
 # ── New-message detection ──────────────────────────────────────────────
@@ -152,6 +157,91 @@ def _is_follow_up_due(deal) -> bool:
     return timezone.now() >= deal.next_follow_up_at
 
 
+# ── Template sequence ──────────────────────────────────────────────────
+
+
+def _send_template_message(session, deal, template: str) -> None:
+    """Render and send a campaign message template.
+
+    The first touch schedules the single follow-up three days out. The final
+    touch closes the deal immediately as unresponsive; replies that arrive
+    later are still handled by the AI agent via the reply-after-close window.
+    """
+    from linkedin.actions.message import send_raw_message
+    from linkedin.db.chat import sync_conversation
+    from linkedin.db.deals import set_profile_state
+    from linkedin.message_templates import (
+        TEMPLATE_SEQUENCE_DELAY_DAYS,
+        TEMPLATE_SEQUENCE_MAX_MESSAGES,
+        render_message_template,
+    )
+    from linkedin.models import ActionLog
+
+    campaign = session.campaign
+    public_id = deal.lead.public_identifier
+    message = render_message_template(template, deal, campaign)
+
+    logger.info(
+        "[%s] check_messages template %s: %s", campaign, public_id, message,
+    )
+    sent = send_raw_message(
+        session, _build_send_profile(deal), message, source="ai",
+    )
+    if not sent:
+        logger.warning(
+            "check_messages template %s: send failed — moving to QUALIFIED",
+            public_id,
+        )
+        notify_failure(FailureEvent(
+            title="Template Message Send Failed",
+            detail=f"Template message to {public_id} failed — deal moved to QUALIFIED",
+            campaign=str(campaign),
+            task_type="check_messages",
+            lead=public_id,
+        ))
+        set_profile_state(session, public_id, ProfileState.QUALIFIED.value)
+        return
+
+    session.linkedin_profile.record_action(
+        ActionLog.ActionType.FOLLOW_UP, campaign,
+    )
+    deal.unanswered_follow_up_count += 1
+    deal.save(update_fields=["unanswered_follow_up_count"])
+
+    # Persist the outgoing message locally (best-effort).
+    try:
+        sync_conversation(session, public_id)
+    except Exception:
+        logger.exception(
+            "check_messages template: post-send sync failed for %s (best-effort)",
+            public_id,
+        )
+        notify_failure(FailureEvent(
+            title="Post-Template Sync Failed",
+            detail=f"Conversation sync after template message failed for {public_id}",
+            campaign=str(campaign),
+            task_type="check_messages",
+            lead=public_id,
+        ))
+
+    if deal.unanswered_follow_up_count >= TEMPLATE_SEQUENCE_MAX_MESSAGES:
+        set_profile_state(
+            session, public_id, ProfileState.COMPLETED.value,
+            outcome="unresponsive",
+        )
+        logger.info(
+            "[%s] check_messages template sequence complete for %s — "
+            "closed as unresponsive",
+            campaign, public_id,
+        )
+        return
+
+    _stamp_next_follow_up(
+        deal, delay_hours=TEMPLATE_SEQUENCE_DELAY_DAYS * 24,
+    )
+    deal.save()  # bump update_date
+
+
 # ── Nudge handler ──────────────────────────────────────────────────────
 
 
@@ -159,6 +249,8 @@ def _handle_follow_up_nudge(session, deal, conv=None):
     """Send a proactive follow-up nudge (or first message for new connections).
 
     Handles:
+    - Campaign template sequence (first message + one follow-up) when the
+      campaign has ``first_message_template`` configured.
     - Max-unanswered limit → complete as unresponsive.
     - Manual message detection → stamp 7d delay and skip.
     - LLM-agent decision → send nudge / mark completed / wait.
@@ -168,10 +260,18 @@ def _handle_follow_up_nudge(session, deal, conv=None):
     from linkedin.db.chat import sync_conversation
     from linkedin.db.deals import set_profile_state
     from linkedin.db.summaries import materialize_profile_summary_if_missing
+    from linkedin.message_templates import (
+        TEMPLATE_SEQUENCE_MAX_MESSAGES,
+        template_for_step,
+    )
     from linkedin.models import ActionLog
 
     campaign = session.campaign
     public_id = deal.lead.public_identifier
+    template_mode = bool(campaign.first_message_template)
+    max_messages = (
+        TEMPLATE_SEQUENCE_MAX_MESSAGES if template_mode else MAX_UNANSWERED_FOLLOW_UPS
+    )
 
     if not session.linkedin_profile.can_execute(ActionLog.ActionType.FOLLOW_UP):
         logger.info(
@@ -189,18 +289,22 @@ def _handle_follow_up_nudge(session, deal, conv=None):
         return
 
     # Max unanswered check
-    if deal.unanswered_follow_up_count >= MAX_UNANSWERED_FOLLOW_UPS:
+    if deal.unanswered_follow_up_count >= max_messages:
         logger.info(
-            "[%s] check_messages nudge %s: reached max unanswered (%d) — "
+            "[%s] check_messages nudge %s: reached max messages (%d) — "
             "marking as unresponsive",
-            campaign, public_id, MAX_UNANSWERED_FOLLOW_UPS,
+            campaign, public_id, max_messages,
         )
         set_profile_state(
             session, public_id, ProfileState.COMPLETED.value, outcome="unresponsive",
         )
         return
 
-    materialize_profile_summary_if_missing(deal, session)
+    template = template_for_step(campaign, deal) if template_mode else ""
+
+    # The AI agent needs the lead's profile summary; template mode does not.
+    if not template:
+        materialize_profile_summary_if_missing(deal, session)
 
     # Sync so we have fresh data for manual-message detection
     sync_conversation(session, public_id)
@@ -212,6 +316,11 @@ def _handle_follow_up_nudge(session, deal, conv=None):
             campaign, public_id,
         )
         _notify_manual_intervention(session, deal, public_id)
+        if template_mode:
+            # A human owns the conversation now — never send an automated
+            # template follow-up over it.
+            _stamp_next_follow_up(deal, delay_hours=7 * 24)  # 7 days
+            return
         deal.unanswered_follow_up_count += 1
         if deal.unanswered_follow_up_count >= MAX_UNANSWERED_FOLLOW_UPS:
             set_profile_state(
@@ -221,6 +330,10 @@ def _handle_follow_up_nudge(session, deal, conv=None):
             return
         deal.save(update_fields=["unanswered_follow_up_count"])
         _stamp_next_follow_up(deal, delay_hours=7 * 24)  # 7 days
+        return
+
+    if template:
+        _send_template_message(session, deal, template)
         return
 
     decision = run_follow_up_agent(session, deal)
@@ -303,11 +416,37 @@ def _handle_follow_up_nudge(session, deal, conv=None):
 # ── Main handler ───────────────────────────────────────────────────────
 
 
+def _tracked_deals(campaign) -> list:
+    """Deals whose inbox conversations should be scanned.
+
+    CONNECTED deals get replies and proactive nudges. Deals closed as
+    unresponsive by the template sequence stay tracked for a grace window so
+    a late reply still reaches the AI conversation agent (reply-only — the
+    nudge paths skip non-CONNECTED deals).
+    """
+    from crm.models import Deal
+
+    cutoff = timezone.now() - timedelta(days=REPLY_AFTER_CLOSE_DAYS)
+    return list(
+        Deal.objects.filter(
+            Q(state=ProfileState.CONNECTED, outcome="")
+            | Q(
+                state=ProfileState.COMPLETED,
+                outcome="unresponsive",
+                update_date__gte=cutoff,
+            ),
+            campaign=campaign,
+            lead__disqualified=False,
+            lead__urn__isnull=False,
+        ).select_related("lead")
+    )
+
+
 def handle_check_messages(task, session, qualifiers):
     """Scan the LinkedIn inbox for tracked leads, then handle both replies
     and proactive nudges. Once a lead has replied, all follow-up activity
     stops for that deal (temporary guard)."""
-    from crm.models import Deal, Lead
+    from crm.models import Lead
     from linkedin.api.client import PlaywrightLinkedinAPI
     from linkedin.api.messaging import fetch_conversations
     from linkedin.db.chat import sync_conversation
@@ -317,22 +456,14 @@ def handle_check_messages(task, session, qualifiers):
 
     campaign = session.campaign
 
-    # ── 1. Gather tracked CONNECTED deals ───────────────────────────
-    tracked_deals = list(
-        Deal.objects.filter(
-            campaign=campaign,
-            state=ProfileState.CONNECTED,
-            outcome="",
-            lead__disqualified=False,
-            lead__urn__isnull=False,
-        ).select_related("lead")
-    )
+    # ── 1. Gather tracked deals (CONNECTED + recently closed) ───────
+    tracked_deals = _tracked_deals(campaign)
 
     if not tracked_deals:
         logger.info("[%s] check_messages: no CONNECTED leads with URNs", campaign)
         return
 
-    tracked_urns: dict[str, Deal] = {}
+    tracked_urns: dict[str, object] = {}
     urn_to_last_sync: dict[str, object] = {}
     ct = ContentType.objects.get_for_model(Lead)
 
@@ -396,9 +527,10 @@ def handle_check_messages(task, session, qualifiers):
         )
 
         if has_new is False:
-            # Conversation is read — no new message from lead
-            # Check if it's time for a proactive nudge
-            if _is_follow_up_due(deal):
+            # Conversation is read — no new message from lead.
+            # Nudges are only for CONNECTED deals; recently closed deals are
+            # tracked for replies only.
+            if deal.state == ProfileState.CONNECTED and _is_follow_up_due(deal):
                 logger.info(
                     "[%s] %s %s — nudge due (next_follow_up_at due)",
                     campaign,
@@ -446,8 +578,8 @@ def handle_check_messages(task, session, qualifiers):
                 "[%s] check_messages %s: synced but no new incoming messages",
                 campaign, public_id,
             )
-            # Still check nudge eligibility
-            if _is_follow_up_due(deal):
+            # Still check nudge eligibility (CONNECTED only)
+            if deal.state == ProfileState.CONNECTED and _is_follow_up_due(deal):
                 logger.info(
                     "[%s] %s %s — nudge due (no lead reply after sync)",
                     campaign,
@@ -465,6 +597,19 @@ def handle_check_messages(task, session, qualifiers):
             public_id,
             new_incoming.content or "",
         )
+
+        # A reply to a deal closed as unresponsive reopens the conversation.
+        if deal.state == ProfileState.COMPLETED:
+            logger.info(
+                "[%s] check_messages %s: reply after close \u2014 reopening as CONNECTED",
+                campaign, public_id,
+            )
+            set_profile_state(
+                session, public_id, ProfileState.CONNECTED.value,
+                clear_outcome=True,
+            )
+            deal.state = ProfileState.CONNECTED
+            deal.outcome = ""
 
         # Manual intervention check
         if _has_manual_messages_recently(deal, session):
@@ -635,6 +780,8 @@ def handle_check_messages(task, session, qualifiers):
             continue  # already handled above
 
         public_id = deal.lead.public_identifier
+        if deal.state != ProfileState.CONNECTED:
+            continue  # recently closed deals are reply-only
         if not _is_follow_up_due(deal):
             continue
 

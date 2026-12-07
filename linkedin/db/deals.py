@@ -72,11 +72,21 @@ def _existing_deal_or_lead(public_id: str, campaign):
 # ── State transitions ──
 
 
-def set_profile_state(session, public_identifier: str, new_state: str, reason: str = "", outcome: str = ""):
+def set_profile_state(
+    session,
+    public_identifier: str,
+    new_state: str,
+    reason: str = "",
+    outcome: str = "",
+    clear_outcome: bool = False,
+):
     """Move the Deal to the corresponding state and enqueue the implied next task.
 
     Campaign-scoped: only finds Deals in the current campaign.
     Raises ValueError if no Deal exists.
+
+    ``clear_outcome`` resets a previously stamped outcome (used when a reply
+    revives a deal that was closed as unresponsive).
 
     Task creation for state-driven transitions (CONNECTED → follow_up,
     PENDING → check_pending) happens here via the scheduler hook — callers
@@ -102,6 +112,8 @@ def set_profile_state(session, public_identifier: str, new_state: str, reason: s
         deal.reason = reason
     if outcome:
         deal.outcome = outcome
+    elif clear_outcome:
+        deal.outcome = ""
 
     deal.save()
 

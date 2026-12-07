@@ -22,6 +22,16 @@ class SiteConfigAdmin(admin.ModelAdmin):
 class CampaignAdmin(admin.ModelAdmin):
     list_display = ("name", "booking_link")
     filter_horizontal = ("users",)
+    fields = (
+        "name",
+        "users",
+        "product_docs",
+        "campaign_objective",
+        "booking_link",
+        "first_message_template",
+        "follow_up_template",
+        "seed_public_ids",
+    )
 
 
 @admin.register(LinkedInProfile)

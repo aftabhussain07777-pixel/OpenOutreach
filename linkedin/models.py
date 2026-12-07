@@ -67,6 +67,24 @@ class Campaign(models.Model):
     product_docs = models.TextField(blank=True)
     campaign_objective = models.TextField(blank=True)
     booking_link = models.URLField(max_length=500, blank=True)
+    first_message_template = models.TextField(
+        blank=True,
+        default="",
+        help_text=(
+            "First message after the connection is accepted. Supports "
+            "{first_name}, {last_name}, {industry}, {booking_link}. "
+            "Leave blank to use the AI outreach agent."
+        ),
+    )
+    follow_up_template = models.TextField(
+        blank=True,
+        default="",
+        help_text=(
+            "Single follow-up sent 3 days after the first message. Supports "
+            "{first_name}, {last_name}, {industry}, {booking_link}. "
+            "Leave blank to let the AI agent write the follow-up."
+        ),
+    )
     seed_public_ids = models.JSONField(default=list, blank=True)
     model_blob = models.BinaryField(null=True, blank=True)
 
