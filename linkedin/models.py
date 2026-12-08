@@ -140,10 +140,12 @@ class LinkedInProfile(models.Model):
 
         return True
 
-    def record_action(self, action_type: str, campaign: Campaign) -> None:
-        """Persist a rate-limited action."""
+    def record_action(self, action_type: str, campaign: Campaign,
+                      effort_seconds: int | None = None) -> None:
+        """Persist a rate-limited action (with optional human effort in seconds)."""
         ActionLog.objects.create(
             linkedin_profile=self, campaign=campaign, action_type=action_type,
+            effort_seconds=effort_seconds,
         )
 
     def mark_exhausted(self, action_type: str) -> None:
@@ -199,6 +201,11 @@ class ActionLog(models.Model):
         related_name="action_logs",
     )
     action_type = models.CharField(max_length=20, choices=ActionType.choices)
+    effort_seconds = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="Human effort spent on this action, in seconds — the cost "
+                  "coefficient for the pipeline_matrix command.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

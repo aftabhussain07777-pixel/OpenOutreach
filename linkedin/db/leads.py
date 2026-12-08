@@ -70,7 +70,7 @@ def promote_lead_to_deal(session, public_id: str, reason: str = ""):
 
     Returns the Deal.
     """
-    from crm.models import Lead, Deal
+    from crm.models import Lead, Deal, DealStateTransition
 
     lead = Lead.objects.filter(public_identifier=public_id).first()
     if not lead:
@@ -82,6 +82,7 @@ def promote_lead_to_deal(session, public_id: str, reason: str = ""):
         state=ProfileState.QUALIFIED,
         reason=reason,
     )
+    DealStateTransition.record(deal, "", ProfileState.QUALIFIED, reason=reason)
 
     from termcolor import colored
     logger.info("%s %s", public_id, colored("QUALIFIED", "green", attrs=["bold"]))

@@ -92,7 +92,7 @@ def set_profile_state(
     PENDING → check_pending) happens here via the scheduler hook — callers
     do not enqueue directly.
     """
-    from crm.models import Deal
+    from crm.models import Deal, DealStateTransition
     from linkedin.tasks.scheduler import on_deal_state_entered
 
     deal = (
@@ -103,6 +103,7 @@ def set_profile_state(
     if not deal:
         raise ValueError(f"No Deal for {public_identifier} — cannot set state {new_state}")
 
+    old_state = deal.state
     ps = ProfileState(new_state)
     state_changed = (deal.state != ps)
 
@@ -116,6 +117,9 @@ def set_profile_state(
         deal.outcome = ""
 
     deal.save()
+
+    if state_changed:
+        DealStateTransition.record(deal, old_state, ps, reason=reason, outcome=outcome)
 
     label, color, attrs = _STATE_LOG_STYLE.get(ps, ("ERROR", "red", ["bold"]))
     suffix = f" ({reason})" if reason else ""
@@ -189,13 +193,15 @@ def _create_deal(
     *, lead, state, session,
     outcome="", reason="",
 ):
-    """Shared Deal creation with common defaults."""
-    from crm.models import Deal
+    """Shared Deal creation with common defaults (records the entry transition)."""
+    from crm.models import Deal, DealStateTransition
 
-    return Deal.objects.create(
+    deal = Deal.objects.create(
         lead=lead,
         campaign=session.campaign,
         state=state,
         outcome=outcome,
         reason=reason,
     )
+    DealStateTransition.record(deal, "", state, reason=reason, outcome=outcome)
+    return deal

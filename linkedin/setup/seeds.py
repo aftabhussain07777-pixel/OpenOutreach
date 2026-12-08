@@ -36,7 +36,7 @@ def create_seed_leads(campaign, public_ids: list[str]) -> int:
 
     Returns the number of new seeds created.
     """
-    from crm.models import Deal, Lead
+    from crm.models import Deal, Lead, DealStateTransition
 
     existing_seeds = set(campaign.seed_public_ids or [])
     created = 0
@@ -50,11 +50,12 @@ def create_seed_leads(campaign, public_ids: list[str]) -> int:
             existing_seeds.add(public_id)
             continue
 
-        Deal.objects.create(
+        deal = Deal.objects.create(
             lead=lead,
             campaign=campaign,
             state=ProfileState.QUALIFIED,
         )
+        DealStateTransition.record(deal, "", ProfileState.QUALIFIED)
         existing_seeds.add(public_id)
         created += 1
         logger.info("Seed %s → QUALIFIED", public_id)

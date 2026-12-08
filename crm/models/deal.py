@@ -82,9 +82,69 @@ class Deal(models.Model):
         help_text="Set when the opportunity detector triggered a notification — "
                   "human takeover in progress, agent auto-replies are paused",
     )
+    # ── Funnel / value accounting (see docs/money_as_illusion_matrix.md) ──
+    value = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True,
+        help_text="Monetary value of the closed deal — the price vector p.",
+    )
+    cost_to_deliver = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True,
+        help_text="Cost to deliver the service for this deal (optional).",
+    )
+    is_referral = models.BooleanField(
+        default=False,
+        help_text="True when the lead arrived via referral from an existing "
+                  "client — the growth knob g.",
+    )
     creation_date = models.DateTimeField(default=timezone.now)
     update_date = models.DateTimeField(auto_now=True)
 
     def __str__(self):
         lead_str = str(self.lead) if self.lead_id else "?"
         return f"{lead_str} [{self.state}]"
+
+
+class DealStateTransition(models.Model):
+    """Append-only log of ``Deal`` state changes — the funnel transition matrix source.
+
+    One row per state change, plus one row per Deal creation (``from_state=""``,
+    the funnel entry). The ``pipeline_matrix`` management command aggregates these
+    into conversion rates and the inverse funnel. See
+    ``docs/money_as_illusion_matrix.md``.
+    """
+
+    class Meta:
+        app_label = "crm"
+        indexes = [
+            models.Index(fields=["campaign", "created_at"]),
+            models.Index(fields=["from_state", "to_state"]),
+        ]
+
+    deal = models.ForeignKey(
+        Deal, on_delete=models.CASCADE, related_name="state_transitions",
+    )
+    campaign = models.ForeignKey(
+        "linkedin.Campaign", on_delete=models.CASCADE, related_name="state_transitions",
+    )
+    from_state = models.CharField(max_length=20, blank=True, default="")
+    to_state = models.CharField(max_length=20)
+    reason = models.CharField(max_length=500, blank=True, default="")
+    outcome = models.CharField(max_length=20, blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    @classmethod
+    def record(cls, deal, from_state, to_state, reason="", outcome=""):
+        """Record a single state transition for ``deal`` (accepts enums or strings)."""
+        from_state = getattr(from_state, "value", from_state) or ""
+        to_state = getattr(to_state, "value", to_state)
+        return cls.objects.create(
+            deal=deal,
+            campaign=deal.campaign,
+            from_state=from_state,
+            to_state=to_state,
+            reason=(reason or "")[:500],
+            outcome=getattr(outcome, "value", outcome) or "",
+        )
+
+    def __str__(self):
+        return f"{self.from_state or '(entry)'} -> {self.to_state}"
