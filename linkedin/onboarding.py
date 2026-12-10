@@ -52,6 +52,20 @@ class OnboardConfig:
     follow_up_daily_limit: int = DEFAULT_FOLLOW_UP_DAILY_LIMIT
     legal_acceptance: bool = False
 
+    @classmethod
+    def from_json(cls, path: str) -> "OnboardConfig":
+        """Build an OnboardConfig from a JSON file (non-interactive / cloud).
+
+        Unknown keys are ignored; missing keys fall back to the dataclass
+        defaults, so a partial JSON is valid.
+        """
+        import json
+
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        kwargs = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**kwargs)
+
 
 # ---------------------------------------------------------------------------
 # State inspection
