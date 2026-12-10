@@ -33,4 +33,6 @@ services:
       - .:/app
     # noVNC + x11vnc (-nopw) — must stay loopback-only; access via SSH tunnel.
     ports:
-      - "127.0.0.1:6080:6080"
+      # Host port for the noVNC viewer, configurable per instance so a
+      # second instance can run alongside the first (6080 vs 6081).
+      - "127.0.0.1:${VNC_PORT:-6080}:6080"
