@@ -15,7 +15,11 @@ from linkedin.ml.qualifier import BayesianQualifier
 from linkedin.models import ActionLog, Task
 from linkedin.tasks.check_pending import handle_check_pending
 from linkedin.tasks.connect import ConnectStrategy, handle_connect
-from linkedin.tasks.check_messages import _handle_follow_up_nudge
+from linkedin.tasks.check_messages import (
+    MAX_SEND_RETRIES,
+    SEND_RETRY_BACKOFF_HOURS,
+    _handle_follow_up_nudge,
+)
 
 SAMPLE_PROFILE = {
     "first_name": "Alice",
@@ -324,7 +328,7 @@ class TestHandleFollowUp:
     @patch("linkedin.db.chat.sync_conversation")
     @patch("linkedin.actions.message.send_raw_message", return_value=False)
     @patch("linkedin.agents.follow_up.run_follow_up_agent")
-    def test_send_failure_resets_to_qualified(self, mock_agent, mock_send, mock_sync, mock_materialize, fake_session):
+    def test_send_failure_backs_off_and_keeps_connected(self, mock_agent, mock_send, mock_sync, mock_materialize, fake_session):
         mock_agent.return_value = FollowUpDecision(
             action="send_message",
             message="Hi!",
@@ -339,6 +343,7 @@ class TestHandleFollowUp:
         deal = Deal.objects.get(lead__public_identifier="alice", campaign=fake_session.campaign)
         _handle_follow_up_nudge(fake_session, deal)
 
+        # A transient send failure must NOT demote an already-connected lead.
         assert (
             ActionLog.objects.filter(action_type=ActionLog.ActionType.FOLLOW_UP).count()
             == 0
@@ -346,7 +351,39 @@ class TestHandleFollowUp:
         deal = Deal.objects.get(
             lead__public_identifier="alice", campaign=fake_session.campaign
         )
+        assert deal.state == ProfileState.CONNECTED
+        assert deal.send_retry_count == 1
+        assert deal.unanswered_follow_up_count == 0
+        delay = deal.next_follow_up_at - timezone.now()
+        assert timedelta(hours=SEND_RETRY_BACKOFF_HOURS) - timedelta(minutes=5) < delay <= timedelta(hours=SEND_RETRY_BACKOFF_HOURS, minutes=1)
+
+    @patch("linkedin.db.summaries.materialize_profile_summary_if_missing")
+    @patch("linkedin.db.chat.sync_conversation")
+    @patch("linkedin.actions.message.send_raw_message", return_value=False)
+    @patch("linkedin.agents.follow_up.run_follow_up_agent")
+    def test_send_failure_gives_up_after_max_retries(self, mock_agent, mock_send, mock_sync, mock_materialize, fake_session):
+        mock_agent.return_value = FollowUpDecision(
+            action="send_message",
+            message="Hi!",
+            follow_up_hours=24,
+            user_states=_SAMPLE_USER_STATES,
+            objective=Objective(category="continue", description="Explore interest"),
+            conversation_summary="Quick check-in",
+            action_reason="Quick check-in",
+        )
+        _make_connected(fake_session)
+
+        deal = Deal.objects.get(lead__public_identifier="alice", campaign=fake_session.campaign)
+        deal.send_retry_count = MAX_SEND_RETRIES - 1
+        deal.save(update_fields=["send_retry_count"])
+
+        _handle_follow_up_nudge(fake_session, deal)
+
+        deal = Deal.objects.get(
+            lead__public_identifier="alice", campaign=fake_session.campaign
+        )
         assert deal.state == ProfileState.QUALIFIED
+        assert deal.send_retry_count == MAX_SEND_RETRIES
 
     @patch("linkedin.db.summaries.materialize_profile_summary_if_missing")
     @patch("linkedin.db.chat.sync_conversation")
@@ -447,6 +484,30 @@ class TestTemplateSequence:
         assert deal.state == ProfileState.CONNECTED
         assert deal.unanswered_follow_up_count == 1
         assert timedelta(hours=71) < (deal.next_follow_up_at - timezone.now()) <= timedelta(hours=73)
+
+    @patch("linkedin.tasks.check_messages._has_manual_messages_recently", return_value=False)
+    @patch("linkedin.db.chat.sync_conversation")
+    @patch("linkedin.actions.message.send_raw_message", return_value=False)
+    @patch("linkedin.agents.follow_up.run_follow_up_agent")
+    def test_template_send_failure_keeps_connected_and_retries(
+        self, mock_agent, mock_send, mock_sync, mock_manual, fake_session
+    ):
+        """A failed first-message send must not demote a connected lead."""
+        _configure_templates(fake_session)
+        _make_connected(fake_session)
+
+        deal = Deal.objects.get(lead__public_identifier="alice", campaign=fake_session.campaign)
+        _handle_follow_up_nudge(fake_session, deal)
+
+        mock_agent.assert_not_called()
+        assert ActionLog.objects.filter(action_type=ActionLog.ActionType.FOLLOW_UP).count() == 0
+
+        deal.refresh_from_db()
+        assert deal.state == ProfileState.CONNECTED
+        assert deal.send_retry_count == 1
+        assert deal.unanswered_follow_up_count == 0
+        delay = deal.next_follow_up_at - timezone.now()
+        assert timedelta(hours=SEND_RETRY_BACKOFF_HOURS) - timedelta(minutes=5) < delay <= timedelta(hours=SEND_RETRY_BACKOFF_HOURS, minutes=1)
 
     @patch("linkedin.db.chat.sync_conversation")
     @patch("linkedin.actions.message.send_raw_message", return_value=True)

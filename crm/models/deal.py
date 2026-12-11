@@ -46,6 +46,11 @@ class Deal(models.Model):
         default=0,
         help_text="Number of consecutive AI follow-ups without a reply"
     )
+    send_retry_count = models.IntegerField(
+        default=0,
+        help_text="Consecutive failed message sends awaiting retry. Reset on a "
+                  "successful send; used to back off then give up gracefully.",
+    )
     next_check_pending_at = models.DateTimeField(null=True, blank=True, db_index=True)
     next_follow_up_at = models.DateTimeField(
         null=True, blank=True, db_index=True,

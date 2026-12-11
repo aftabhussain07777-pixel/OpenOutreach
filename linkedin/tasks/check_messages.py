@@ -43,6 +43,14 @@ logger = logging.getLogger(__name__)
 # late reply still reaches the AI conversation agent (reply-only, no nudges).
 REPLY_AFTER_CLOSE_DAYS = 30
 
+# Message-send retry policy. A freshly accepted connection may not have its
+# conversation thread indexed yet, so the first send can fail transiently
+# ("no conversation found", locator timeout). Retry with a backoff instead of
+# demoting the deal — the lead is already connected. Only after
+# ``MAX_SEND_RETRIES`` consecutive failures do we fall back to QUALIFIED.
+SEND_RETRY_BACKOFF_HOURS = 2
+MAX_SEND_RETRIES = 6
+
 
 # ── New-message detection ──────────────────────────────────────────────
 
@@ -157,6 +165,51 @@ def _is_follow_up_due(deal) -> bool:
     return timezone.now() >= deal.next_follow_up_at
 
 
+# ── Send-failure retry ─────────────────────────────────────────────────
+
+
+def _handle_send_failure(session, deal, public_id: str, context: str) -> None:
+    """Handle a failed message send without demoting an already-connected lead.
+
+    A transient failure (thread not indexed yet, locator timeout on a brand-new
+    conversation) must not throw the deal back to QUALIFIED. We keep the deal
+    CONNECTED, back off ``next_follow_up_at`` and retry on a later
+    check_messages slot. ``send_retry_count`` tracks consecutive failures; after
+    ``MAX_SEND_RETRIES`` we give up and demote to QUALIFIED.
+    """
+    from linkedin.db.deals import set_profile_state
+
+    campaign = session.campaign
+    deal.send_retry_count += 1
+    attempt = deal.send_retry_count
+
+    if attempt >= MAX_SEND_RETRIES:
+        logger.warning(
+            "check_messages %s %s: send failed after %d attempts — moving to QUALIFIED",
+            context, public_id, attempt,
+        )
+        notify_failure(FailureEvent(
+            title="Message Send Failed",
+            detail=(
+                f"{context} message to {public_id} failed after {attempt} attempts "
+                "— deal moved to QUALIFIED"
+            ),
+            campaign=str(campaign),
+            task_type="check_messages",
+            lead=public_id,
+        ))
+        deal.save(update_fields=["send_retry_count"])
+        set_profile_state(session, public_id, ProfileState.QUALIFIED.value)
+        return
+
+    deal.next_follow_up_at = timezone.now() + timedelta(hours=SEND_RETRY_BACKOFF_HOURS)
+    deal.save(update_fields=["send_retry_count", "next_follow_up_at"])
+    logger.warning(
+        "check_messages %s %s: send failed (attempt %d/%d) — retrying in %dh",
+        context, public_id, attempt, MAX_SEND_RETRIES, SEND_RETRY_BACKOFF_HOURS,
+    )
+
+
 # ── Template sequence ──────────────────────────────────────────────────
 
 
@@ -188,25 +241,15 @@ def _send_template_message(session, deal, template: str) -> None:
         session, _build_send_profile(deal), message, source="ai",
     )
     if not sent:
-        logger.warning(
-            "check_messages template %s: send failed — moving to QUALIFIED",
-            public_id,
-        )
-        notify_failure(FailureEvent(
-            title="Template Message Send Failed",
-            detail=f"Template message to {public_id} failed — deal moved to QUALIFIED",
-            campaign=str(campaign),
-            task_type="check_messages",
-            lead=public_id,
-        ))
-        set_profile_state(session, public_id, ProfileState.QUALIFIED.value)
+        _handle_send_failure(session, deal, public_id, "template")
         return
 
     session.linkedin_profile.record_action(
         ActionLog.ActionType.FOLLOW_UP, campaign,
     )
     deal.unanswered_follow_up_count += 1
-    deal.save(update_fields=["unanswered_follow_up_count"])
+    deal.send_retry_count = 0
+    deal.save(update_fields=["unanswered_follow_up_count", "send_retry_count"])
 
     # Persist the outgoing message locally (best-effort).
     try:
@@ -358,25 +401,15 @@ def _handle_follow_up_nudge(session, deal, conv=None):
         )
         sent = send_raw_message(session, profile, decision.message, source="ai")
         if not sent:
-            logger.warning(
-                "check_messages nudge %s: send failed — moving to QUALIFIED",
-                public_id,
-            )
-            notify_failure(FailureEvent(
-                title="Follow-up Nudge Send Failed",
-                detail=f"Nudge to {public_id} failed — deal moved to QUALIFIED",
-                campaign=str(campaign),
-                task_type="check_messages",
-                lead=public_id,
-            ))
-            set_profile_state(session, public_id, ProfileState.QUALIFIED.value)
+            _handle_send_failure(session, deal, public_id, "nudge")
             return
 
         session.linkedin_profile.record_action(
             ActionLog.ActionType.FOLLOW_UP, session.campaign,
         )
         deal.unanswered_follow_up_count += 1
-        deal.save(update_fields=["unanswered_follow_up_count"])
+        deal.send_retry_count = 0
+        deal.save(update_fields=["unanswered_follow_up_count", "send_retry_count"])
 
         delay_hours = max(decision.follow_up_hours, MIN_FOLLOW_UP_HOURS)
         _stamp_next_follow_up(deal, delay_hours=delay_hours)
@@ -719,18 +752,7 @@ def handle_check_messages(task, session, qualifiers):
             }
             sent = send_raw_message(session, profile, decision.message, source="ai")
             if not sent:
-                logger.warning(
-                    "check_messages: reply to %s failed — moving to QUALIFIED",
-                    public_id,
-                )
-                notify_failure(FailureEvent(
-                    title="Message Send Failed",
-                    detail=f"Reply to {public_id} failed — deal moved to QUALIFIED",
-                    campaign=str(campaign),
-                    task_type="check_messages",
-                    lead=public_id,
-                ))
-                set_profile_state(session, public_id, ProfileState.QUALIFIED.value)
+                _handle_send_failure(session, deal, public_id, "reply")
                 continue
 
             session.linkedin_profile.record_action(
@@ -738,9 +760,9 @@ def handle_check_messages(task, session, qualifiers):
             )
             replied_count += 1
 
-            if deal.unanswered_follow_up_count > 0:
-                deal.unanswered_follow_up_count = 0
-                deal.save(update_fields=["unanswered_follow_up_count"])
+            deal.unanswered_follow_up_count = 0
+            deal.send_retry_count = 0
+            deal.save(update_fields=["unanswered_follow_up_count", "send_retry_count"])
 
             delay_hours = max(decision.follow_up_hours, MIN_FOLLOW_UP_HOURS)
             _stamp_next_follow_up(deal, delay_hours=delay_hours)
