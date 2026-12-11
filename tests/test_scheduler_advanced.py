@@ -167,6 +167,14 @@ class TestOnDealStateEntered:
 
 @pytest.mark.django_db
 class TestPlanConnectWindow:
+    @pytest.fixture(autouse=True)
+    def _disable_spacing(self):
+        """Spacing can drop clustered Poisson slots, which makes exact slot
+        counts non-deterministic. Count tests disable it; spacing itself is
+        covered by TestEnforceMinSpacing and the guard tests."""
+        with patch.dict(scheduler.CAMPAIGN_CONFIG, {"connect_min_spacing_seconds": 0}):
+            yield
+
     @patch("linkedin.tasks.scheduler.ENABLE_ACTIVE_HOURS", False)
     def test_creates_slots_for_remaining_daily(self, fake_session):
         fake_session.linkedin_profile.connect_daily_limit = 20
@@ -215,6 +223,64 @@ class TestPlanConnectWindow:
         )
         assert earliest.scheduled_at >= before
         assert earliest.scheduled_at <= timezone.now()
+
+    @patch("linkedin.tasks.scheduler.ENABLE_ACTIVE_HOURS", False)
+    def test_paused_while_weekly_restricted(self, fake_session):
+        lp = fake_session.linkedin_profile
+        lp.connect_restricted_until = timezone.now() + timedelta(days=3)
+        lp.save(update_fields=["connect_restricted_until"])
+
+        created = scheduler.plan_connect_window(fake_session, fake_session.campaign)
+        assert created == 0
+        assert Task.objects.filter(task_type=Task.TaskType.CONNECT).count() == 0
+
+    @patch("linkedin.tasks.scheduler.ENABLE_ACTIVE_HOURS", False)
+    def test_resumes_after_restriction_expires(self, fake_session):
+        lp = fake_session.linkedin_profile
+        lp.connect_restricted_until = timezone.now() - timedelta(minutes=1)
+        lp.save(update_fields=["connect_restricted_until"])
+
+        created = scheduler.plan_connect_window(fake_session, fake_session.campaign)
+        assert created == lp.connect_daily_limit
+
+    @patch.dict("linkedin.tasks.scheduler.CAMPAIGN_CONFIG", {"max_pending_connections": 2})
+    @patch("linkedin.tasks.scheduler.ENABLE_ACTIVE_HOURS", False)
+    def test_paused_when_pending_backlog_at_cap(self, fake_session):
+        from tests.factories import DealFactory
+
+        for _ in range(2):
+            DealFactory(campaign=fake_session.campaign, state=ProfileState.PENDING.value)
+
+        created = scheduler.plan_connect_window(fake_session, fake_session.campaign)
+        assert created == 0
+
+    @patch.dict("linkedin.tasks.scheduler.CAMPAIGN_CONFIG", {"max_pending_connections": 3})
+    @patch("linkedin.tasks.scheduler.ENABLE_ACTIVE_HOURS", False)
+    def test_plans_below_pending_cap(self, fake_session):
+        from tests.factories import DealFactory
+
+        for _ in range(2):
+            DealFactory(campaign=fake_session.campaign, state=ProfileState.PENDING.value)
+
+        created = scheduler.plan_connect_window(fake_session, fake_session.campaign)
+        assert created == fake_session.linkedin_profile.connect_daily_limit
+
+
+class TestEnforceMinSpacing:
+    def test_drops_slots_within_floor(self):
+        now = timezone.now()
+        times = [now, now + timedelta(minutes=5), now + timedelta(minutes=40)]
+        kept = scheduler._enforce_min_spacing(times, 1800)
+        assert kept == [times[0], times[2]]
+
+    def test_keeps_all_when_floor_zero(self):
+        now = timezone.now()
+        times = [now, now + timedelta(minutes=1)]
+        assert scheduler._enforce_min_spacing(times, 0) == times
+
+    def test_single_slot_unchanged(self):
+        now = timezone.now()
+        assert scheduler._enforce_min_spacing([now], 1800) == [now]
 
 
 @pytest.mark.django_db

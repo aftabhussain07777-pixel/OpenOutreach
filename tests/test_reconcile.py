@@ -33,6 +33,7 @@ def _make_connected(session, public_id="alice"):
 
 
 @pytest.mark.django_db
+@patch.dict("linkedin.tasks.scheduler.CAMPAIGN_CONFIG", {"connect_min_spacing_seconds": 0})
 @patch("linkedin.tasks.scheduler.ENABLE_ACTIVE_HOURS", False)
 class TestReconcile:
     @pytest.fixture(autouse=True)

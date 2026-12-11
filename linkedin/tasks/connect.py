@@ -128,7 +128,9 @@ def handle_connect(task, session, qualifiers):
 
     except ReachedConnectionLimit as e:
         logger.warning("Rate limited: %s", e)
-        session.linkedin_profile.mark_exhausted(ActionLog.ActionType.CONNECT)
+        # LinkedIn's invitation cap is weekly (can persist up to a month), so
+        # store a persistent restriction instead of just exhausting "today".
+        session.linkedin_profile.mark_exhausted(ActionLog.ActionType.CONNECT, days=7)
         notify_failure(FailureEvent(
             title="LinkedIn Connection Limit Reached",
             detail=str(e),

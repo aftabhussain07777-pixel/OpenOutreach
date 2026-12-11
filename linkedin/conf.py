@@ -143,6 +143,11 @@ CAMPAIGN_CONFIG = {
     "burst_max_seconds": 3900,   # 65 min
     "break_min_seconds": 600,    # 10 min
     "break_max_seconds": 1200,   # 20 min
+    # Keep connects spread out (no minute-apart bursts) and pause planning
+    # when the unanswered-invitation backlog grows too large — both reduce the
+    # risk of tripping LinkedIn's invitation restrictions.
+    "connect_min_spacing_seconds": 1800,   # 30 min floor between connects
+    "max_pending_connections": 100,        # pause connects at/above this backlog
 }
 
 

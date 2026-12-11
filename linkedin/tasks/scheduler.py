@@ -168,7 +168,25 @@ def _create_lazy_slots(
     return len(times)
 
 
-def _plan_slots(task_type: "Task.TaskType", campaign_id: int, n: int) -> int:
+def _enforce_min_spacing(times: list, min_spacing_seconds: float) -> list:
+    """Drop any slot that falls closer than ``min_spacing_seconds`` to the
+    previously kept slot. Prevents bursty clusters (e.g. two connects minutes
+    apart) while keeping the earliest slots in order."""
+    if min_spacing_seconds <= 0 or len(times) < 2:
+        return times
+    kept = [times[0]]
+    for t in times[1:]:
+        if (t - kept[-1]).total_seconds() >= min_spacing_seconds:
+            kept.append(t)
+    return kept
+
+
+def _plan_slots(
+    task_type: "Task.TaskType",
+    campaign_id: int,
+    n: int,
+    min_spacing_seconds: float = 0,
+) -> int:
     """Schedule *n* lazy slots: one fires immediately, the remaining
     ``n - 1`` are Poisson-spaced across the next 24h working window.
 
@@ -176,28 +194,74 @@ def _plan_slots(task_type: "Task.TaskType", campaign_id: int, n: int) -> int:
     action of a freshly-planned window would sit ``T/n`` away on average
     (the mean of a single ``Exp(n/T)`` draw). That cold-start ramp made
     `make run` feel dead for ~an hour on a 20/day campaign.
+
+    ``min_spacing_seconds`` enforces a floor between consecutive slots so
+    actions are spread out instead of firing in bursts. Slots that break the
+    floor are dropped (the daily planner re-plans the remainder as it goes).
     """
     if n <= 0:
         return 0
     now = timezone.now()
     times = [now] + poisson_slot_times(now, n - 1)
+    times = _enforce_min_spacing(times, min_spacing_seconds)
     return _create_lazy_slots(task_type, campaign_id, times)
+
+
+def _pending_invitation_count(campaign_id: int) -> int:
+    """Number of invitations sent but not yet accepted (PENDING deals)."""
+    from crm.models import Deal
+
+    return Deal.objects.filter(
+        campaign_id=campaign_id, state=ProfileState.PENDING,
+    ).count()
 
 
 def plan_connect_window(session, campaign) -> int:
     """Plan the next 24h of connect slots for *campaign*. No-op when a
     PENDING connect task already exists for the campaign.
 
-    Only the daily limit is consulted — LinkedIn's own weekly ceiling
-    surfaces at the handler boundary via ``ReachedConnectionLimit``.
+    Connect planning is additionally paused when either:
+
+    * LinkedIn's weekly invitation cap is active (``connect_restricted_until``
+      in the future) — the ceiling is external and clearing it is not a matter
+      of our daily limit; or
+    * the pending-invitation backlog has reached ``max_pending_connections``
+      — a growing pile of unanswered invitations is itself a named trigger
+      for LinkedIn restrictions.
     """
     if _has_pending(Task.TaskType.CONNECT, campaign.pk):
         return 0
 
     profile = session.linkedin_profile
+
+    if (
+        profile.connect_restricted_until is not None
+        and timezone.now() < profile.connect_restricted_until
+    ):
+        logger.info(
+            "[%s] connect planning paused — LinkedIn invitation cap active until %s",
+            campaign, profile.connect_restricted_until,
+        )
+        return 0
+
+    max_pending = CAMPAIGN_CONFIG.get("max_pending_connections", 0)
+    if max_pending:
+        pending = _pending_invitation_count(campaign.pk)
+        if pending >= max_pending:
+            logger.info(
+                "[%s] connect planning paused — %d pending invitations >= cap %d",
+                campaign, pending, max_pending,
+            )
+            return 0
+
     n = max(0, profile.connect_daily_limit - profile._daily_count("connect"))
 
-    created = _plan_slots(Task.TaskType.CONNECT, campaign.pk, n)
+    created = _plan_slots(
+        Task.TaskType.CONNECT,
+        campaign.pk,
+        n,
+        min_spacing_seconds=CAMPAIGN_CONFIG.get("connect_min_spacing_seconds", 0),
+    )
     if created:
         logger.info(
             "[%s] planned %d connect slots over next 24h — 1 fires now, "

@@ -78,6 +78,41 @@ class TestExhaustion:
 
 
 @pytest.mark.django_db
+class TestConnectWeeklyRestriction:
+    """LinkedIn's weekly invitation cap persists across days/restarts."""
+
+    def test_days_sets_persistent_restriction(self, fake_session):
+        lp = fake_session.linkedin_profile
+        lp.mark_exhausted(ActionLog.ActionType.CONNECT, days=7)
+
+        lp.refresh_from_db()
+        assert lp.connect_restricted_until is not None
+        assert lp.connect_restricted_until > timezone.now()
+        assert not lp.can_execute(ActionLog.ActionType.CONNECT)
+
+    def test_no_days_does_not_persist(self, fake_session):
+        lp = fake_session.linkedin_profile
+        lp.mark_exhausted(ActionLog.ActionType.CONNECT)
+
+        lp.refresh_from_db()
+        assert lp.connect_restricted_until is None
+
+    def test_expired_restriction_allows_connect(self, fake_session):
+        lp = fake_session.linkedin_profile
+        lp.connect_restricted_until = timezone.now() - timedelta(minutes=1)
+        lp.save(update_fields=["connect_restricted_until"])
+
+        assert lp.can_execute(ActionLog.ActionType.CONNECT)
+
+    def test_restriction_does_not_block_follow_up(self, fake_session):
+        lp = fake_session.linkedin_profile
+        lp.mark_exhausted(ActionLog.ActionType.CONNECT, days=7)
+
+        # A connect restriction must not stop message follow-ups.
+        assert lp.can_execute(ActionLog.ActionType.FOLLOW_UP)
+
+
+@pytest.mark.django_db
 class TestFollowUpLimits:
     def test_follow_up_daily_limit(self, fake_session):
         lp = fake_session.linkedin_profile

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 
 from django.contrib.auth.models import User
 from django.db import models
@@ -114,6 +114,12 @@ class LinkedInProfile(models.Model):
     active = models.BooleanField(default=True)
     connect_daily_limit = models.PositiveIntegerField(default=20)
     follow_up_daily_limit = models.PositiveIntegerField(default=25)
+    connect_restricted_until = models.DateTimeField(
+        null=True, blank=True,
+        help_text="LinkedIn's weekly invitation cap is active until this time. "
+                  "Set when the 'weekly connection limit' popup is seen; connect "
+                  "planning is paused while it is in the future.",
+    )
     legal_accepted = models.BooleanField(default=False)
     cookie_data = models.JSONField(null=True, blank=True)
     newsletter_processed = models.BooleanField(default=False)
@@ -124,6 +130,16 @@ class LinkedInProfile(models.Model):
 
     def can_execute(self, action_type: str) -> bool:
         """Check if the action is allowed under the daily rate limit."""
+        # Persistent external restriction — LinkedIn's weekly invitation cap.
+        # Survives restarts and spans days, unlike the per-day _exhausted flag.
+        if action_type == ActionLog.ActionType.CONNECT:
+            self.refresh_from_db(fields=["connect_restricted_until"])
+            if (
+                self.connect_restricted_until is not None
+                and timezone.now() < self.connect_restricted_until
+            ):
+                return False
+
         # Reset exhaustion flag on a new day
         exhausted_date = self._exhausted.get(action_type)
         if exhausted_date is not None and exhausted_date != date.today():
@@ -148,10 +164,24 @@ class LinkedInProfile(models.Model):
             effort_seconds=effort_seconds,
         )
 
-    def mark_exhausted(self, action_type: str) -> None:
-        """Mark the action type as externally exhausted for today."""
+    def mark_exhausted(self, action_type: str, *, days: int = 0) -> None:
+        """Mark the action type as externally exhausted.
+
+        With ``days=0`` (default) the action is exhausted for the rest of today
+        only. With ``days>0`` a persistent ``connect_restricted_until`` is stored
+        on the profile so the restriction survives restarts and spans days —
+        used for LinkedIn's weekly invitation cap, which clears after about a
+        week (or longer when triggered by a large pending backlog).
+        """
         self._exhausted[action_type] = date.today()
-        logger.warning("Rate limit: %s externally exhausted for today", action_type)
+        if days > 0 and action_type == ActionLog.ActionType.CONNECT:
+            self.connect_restricted_until = timezone.now() + timedelta(days=days)
+            self.save(update_fields=["connect_restricted_until"])
+        logger.warning(
+            "Rate limit: %s externally exhausted %s",
+            action_type,
+            f"for {days} day(s)" if days > 0 else "for today",
+        )
 
     def _daily_count(self, action_type: str) -> int:
         today_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
